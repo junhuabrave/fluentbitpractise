@@ -19,8 +19,9 @@ Log sources
   Modify filter        stamp static metadata per source (host, source_id, service, owner_team)
         │
         ▼
-  Python filter ───────── alert_rules.py ─────── rules.json
-    • regex match                                   rule definitions (hot-reloaded)
+  Rule engine filter ──── alert_rules.py  ─────── rules.json
+    (Python or Lua)    └── alert_rules.lua ─────── rules.lua   (generated)
+    • regex match
     • threshold sliding window
     • absence / heartbeat detection
         │
@@ -42,12 +43,23 @@ Log sources
 
 ```
 .
-├── fluent-bit.conf       Fluent Bit pipeline configuration
-├── parsers.conf          Log format parsers (regex, JSON)
-├── alert_rules.py        Python filter — rule engine (Fluent Bit calls this per record)
-├── rules.json            Alert rule definitions (hot-reloaded on file change)
-├── test_alert_rules.py   Unit tests — rule engine logic (8 tests)
-└── test_rotation.py      Integration tests — file rotation scenarios (5 tests)
+├── agent/
+│   ├── fluent-bit.conf       Production pipeline config (Python filter, all outputs)
+│   ├── local-dev.conf        Local dev config — Python filter, stdout only
+│   ├── local-dev-lua.conf    Local dev config — Lua filter, stdout only
+│   ├── parsers.conf          Log format parsers (regex, JSON)
+│   │
+│   ├── alert_rules.py        Python rule engine  (production default)
+│   ├── alert_rules.lua       Lua rule engine     (no external dependencies)
+│   │
+│   ├── rules.json            Alert rule definitions — source of truth
+│   ├── rules.lua             Lua-format rules compiled from rules.json (do not edit by hand)
+│   ├── gen_rules_lua.py      Script: regenerates rules.lua from rules.json
+│   │
+│   ├── test_alert_rules.py   Unit tests — rule engine logic (8 tests)
+│   └── test_rotation.py      Integration tests — file rotation scenarios (5 tests)
+│
+└── control-plane/            FastAPI control plane (fleet state, rule distribution)
 ```
 
 ---
@@ -155,6 +167,28 @@ In production Fluent Bit, `Rotate_Wait 10` achieves the equivalent by keeping th
 
 ---
 
+## Local development
+
+```bash
+cd agent
+
+# 1. Seed test logs
+mkdir -p /tmp/test && echo "ERROR, pls call" >> /tmp/test/app.log
+
+# 2. Compile rules (re-run whenever rules.json changes)
+python3 gen_rules_lua.py
+
+# 3. Run with Lua filter (works on Fluent Bit 5.x out of the box)
+fluent-bit -c local-dev-lua.conf
+
+# Or run with Python filter if your build supports it
+fluent-bit -c local-dev.conf
+```
+
+See [agent/README.md](agent/README.md) for full details on configs, rule hot-reload, and the Python vs Lua tradeoff.
+
+---
+
 ## Running the tests
 
 No dependencies beyond the Python standard library.
@@ -211,7 +245,7 @@ curl -s http://localhost:2020/api/v1/metrics | python3 -m json.tool
 
 ## Design decisions
 
-**Python over Lua.** The Fluent Bit Python filter uses the same call interface as the Lua filter but gives access to the full standard library — `hashlib`, `json`, `os`, `time` — without any FFI overhead. The rule engine uses plain substring matching (`in`) rather than `re` for the hot path; switch to `re.search` per rule if you need proper regex.
+**Two filter implementations.** The rule engine exists in both Python (`alert_rules.py`) and Lua (`alert_rules.lua`). Python is the production default — it has proper UUIDs, SHA-1 fingerprints, and HTTP heartbeats. Lua requires no compiled extensions and works on Fluent Bit 5.x out of the box; rules are pre-compiled to `rules.lua` via `gen_rules_lua.py` because `cjson` is not exposed via `require` in FB 5.x. See [agent/README.md](agent/README.md) for the full tradeoff.
 
 **Fingerprint vs alert ID.** `alert_id` is unique per firing. `fingerprint` is stable across repeated firings of the same rule + file combination. PagerDuty dedup keys, Alertmanager grouping, and suppression logic should all key off `fingerprint`.
 

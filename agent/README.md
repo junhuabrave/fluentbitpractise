@@ -19,8 +19,9 @@ Log sources
   Modify filter        stamp static metadata per source (host, source_id, service, owner_team)
         │
         ▼
-  Python filter ───────── alert_rules.py ─────── rules.json
-    • regex match                                   rule definitions (hot-reloaded)
+  Rule engine filter ──── alert_rules.py  ─────── rules.json
+    (Python or Lua)    └── alert_rules.lua ─────── rules.lua   (generated)
+    • regex match
     • threshold sliding window
     • absence / heartbeat detection
         │
@@ -42,10 +43,18 @@ Log sources
 
 ```
 .
-├── fluent-bit.conf       Fluent Bit pipeline configuration
+├── fluent-bit.conf       Production pipeline config (Python filter, all outputs)
+├── local-dev.conf        Local dev config — Python filter, stdout only
+├── local-dev-lua.conf    Local dev config — Lua filter, stdout only
 ├── parsers.conf          Log format parsers (regex, JSON)
-├── alert_rules.py        Python filter — rule engine (Fluent Bit calls this per record)
-├── rules.json            Alert rule definitions (hot-reloaded on file change)
+│
+├── alert_rules.py        Python rule engine  (production default)
+├── alert_rules.lua       Lua rule engine     (no external dependencies)
+│
+├── rules.json            Alert rule definitions — source of truth
+├── rules.lua             Lua-format rules compiled from rules.json (do not edit by hand)
+├── gen_rules_lua.py      Script: regenerates rules.lua from rules.json
+│
 ├── test_alert_rules.py   Unit tests — rule engine logic (8 tests)
 └── test_rotation.py      Integration tests — file rotation scenarios (5 tests)
 ```
@@ -155,6 +164,49 @@ In production Fluent Bit, `Rotate_Wait 10` achieves the equivalent by keeping th
 
 ---
 
+## Local development
+
+Two configs are provided for running Fluent Bit on your laptop against `/tmp`:
+
+| Config | Filter | When to use |
+|---|---|---|
+| `local-dev.conf` | Python (`alert_rules.py`) | Python is available in your Fluent Bit build |
+| `local-dev-lua.conf` | Lua (`alert_rules.lua`) | Default for Fluent Bit 5.x (Python filter not required) |
+
+### Quick start (Lua)
+
+```bash
+# 1. Seed some test log lines
+mkdir -p /tmp/test
+echo "INFO normal startup"  >> /tmp/test/app.log
+echo "ERROR, pls call"      >> /tmp/test/app.log
+echo "ERROR burst1"         >> /tmp/test/app.log
+
+# 2. Compile rules.json → rules.lua (run this whenever rules.json changes)
+python3 gen_rules_lua.py
+
+# 3. Run — alerts appear on stdout as JSON
+fluent-bit -c local-dev-lua.conf
+```
+
+### Updating rules locally
+
+Edit `rules.json`, then regenerate `rules.lua`:
+
+```bash
+python3 gen_rules_lua.py
+```
+
+The Lua filter reloads `rules.lua` automatically every 30 seconds, so you do not need to restart Fluent Bit.
+
+### Override the rules path
+
+```bash
+FB_RULES_PATH=/path/to/other-rules.lua fluent-bit -c local-dev-lua.conf
+```
+
+---
+
 ## Running the tests
 
 No dependencies beyond the Python standard library.
@@ -211,7 +263,12 @@ curl -s http://localhost:2020/api/v1/metrics | python3 -m json.tool
 
 ## Design decisions
 
-**Python over Lua.** The Fluent Bit Python filter uses the same call interface as the Lua filter but gives access to the full standard library — `hashlib`, `json`, `os`, `time` — without any FFI overhead. The rule engine uses plain substring matching (`in`) rather than `re` for the hot path; switch to `re.search` per rule if you need proper regex.
+**Two filter implementations.** The rule engine exists in both Python (`alert_rules.py`) and Lua (`alert_rules.lua`) because they have different dependency profiles:
+
+- **Python** is the production default. It has access to `hashlib`, `json`, `uuid`, and `urllib` from the standard library, which enables proper UUIDs, SHA-1 fingerprints, and HTTP heartbeats to the control plane. Requires Fluent Bit to be built with `--enable-python`.
+- **Lua** requires no compiled extensions. Fluent Bit 5.x ships LuaJIT but does not expose `cjson` via `require`, so rules are pre-compiled to `rules.lua` (a plain Lua table) using `gen_rules_lua.py`. Alert IDs are pseudo-random hex rather than UUIDs, and fingerprints use a simple djb2-style hash — both are fine for dedup purposes. No heartbeat support.
+
+Use Lua locally or in environments where Python is unavailable; use Python in production containers.
 
 **Fingerprint vs alert ID.** `alert_id` is unique per firing. `fingerprint` is stable across repeated firings of the same rule + file combination. PagerDuty dedup keys, Alertmanager grouping, and suppression logic should all key off `fingerprint`.
 

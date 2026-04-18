@@ -1,0 +1,21 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl gnupg python3 ca-certificates && \
+    curl https://packages.fluentbit.io/fluentbit.key | \
+      gpg --dearmor -o /usr/share/keyrings/fluentbit.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/fluentbit.gpg] \
+      https://packages.fluentbit.io/debian/bookworm bookworm main" \
+      > /etc/apt/sources.list.d/fluent-bit.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends fluent-bit && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY parsers.conf    /etc/fluent-bit/parsers.conf
+COPY rules.json      /etc/fluent-bit/rules.json
+COPY alert_rules.py  /etc/fluent-bit/alert_rules.py
+COPY fluent-bit.conf /etc/fluent-bit/fluent-bit.conf
+
+EXPOSE 2020
+
+CMD ["/opt/fluent-bit/bin/fluent-bit", "-c", "/etc/fluent-bit/fluent-bit.conf"]
